@@ -12,12 +12,28 @@ Extremely light pooling at the carrier level.
 
 ```java
 interface Recycler<T> {
+  static <T> Recycler<T> create() { ... }
+
   /** Return previously-released object, or null if no object is available */
   @Nullable
   T acquire();
 
   /** Release an object for a future acquire call */
   void release(T obj);
+}
+
+class Decoder {
+  static final Recycler<List<Object>> RECYCLER = Recycler.create();
+
+  void decode() {
+    List<Object> output = RECYCLER.acquire();
+    if (output == null) output = new ArrayList<>();
+    
+    ...
+
+    output.clear();
+    RECYCLER.release(output);
+  }
 }
 ```
 
