@@ -30,3 +30,4 @@ If IO code (running on the carrier) and virtual threads share a lock, a deadlock
 - Run *all* of the IO code on a virtual thread, including select(). Needs special care because the selector can pin (native selector implementations e.g. io_uring). Needs API (3).
 - Intercept when the carrier thread is parked. Can of worms we don't want to open.
 
+[Reproducer test](https://github.com/mariofusco/loom-experiments/blob/main/src/main/java/org/mfusco/loom/experiments/LoomDeadlockMain.java)
