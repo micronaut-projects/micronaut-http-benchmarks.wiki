@@ -22,17 +22,17 @@ Many approaches have been tried to make asynchronous programming easier in vario
 
 Virtual threads are less memory intensive than platform threads, they are relatively cheap to start, and when a virtual thread goes idle, the carrier thread can pick up another without a heavy context switch. We can start a virtual thread for every connection or every HTTP/2 request with no issue.
 
-Virtual threads work using *continuations*. When there is an operation that needs to block, the JVM saves the stack of the virtual thread into the continuation and returns control to the carrier thread, which can proceed with another virtual thread in the meantime. When the first virtual thread is unblocked, the continuation will be submitted again, the thread stack will be restored, and execution can continue.
+Virtual threads work using *continuations*. Blocking operations in the standard library, such as `Thread.sleep`, have a special path for virtual threads. Instead of actually performing a sleep system call, the JDK instead tells the JVM to *yield* the virtual thread. The JVM saves thread information (e.g. the stack) to a heap data structure. Once the sleep finishes, the JDK will tell the JVM to restore the stack and can continue execution of the virtual thread.
 
-The separation of responsibilities to make this happen in the JDK is quite neat. A continuation is simply a `Runnable` that is submitted to an `Executor`. When the continuation needs to suspend again, `Runnable.run()` finishes. When the thread is resumed, the continuation is resubmitted using `Executor.execute(Runnable)`. The `Executor` implementation is fully Java.
+The separation of responsibilities to make this happen in the JDK is quite neat. The suspension and resumption logic is distinct from the scheduler. A virtual thread is encapsulated by a `Runnable` that is submitted to an `Executor`. When the virtual thread needs to suspend, `Runnable.run()` finishes. When the thread is resumed, the thread is resubmitted using `Executor.execute(Runnable)`. The `Executor` implementation is implemented purely in Java.
 
 The `Executor` used for virtual threads in the JDK is a dedicated `ForkJoinPool`. This pool compromises between *locality* and *progress*: Each platform thread has a local queue and the submission logic tries to avoid moving tasks between platform threads unnecessarily, but if a task "hogs" a platform thread e.g. for a long CPU-intensive operation, other platform threads can *steal* queued tasks to make sure they progress anyway. This approach works reasonably well, but when combined with Netty, there are some drawbacks.
 
-## The problems with `ForkJoinPool` (FJP)
+## Netty and the `ForkJoinPool` (FJP) don't mix well
 
 Say we have a Netty-based web server and want to run each request on a virtual thread for user convenience. The first dilemma is where to run the event loop. If we run the event loop as a virtual thread on the FJP, request tasks can run on the same carrier thread without a context switch. There are three reasons why this doesn't work, however.
 
-- In Netty, the most performant transport implementations use native code. In this native code, Netty sends off system calls that may block the current thread until data becomes available. The JVM cannot suspend the virtual thread in this case–the carrier thread is stuck even though it's not busy and could be running continuations. 
+- In Netty, the most performant transport implementations use native code. In this native code, Netty sends off system calls that may block the current thread until data becomes available. The JVM cannot suspend the virtual thread in this case–the carrier thread is stuck even though it's not busy and could be running continuations.
 - The second issue is that the FJP may transfer the event loop to another platform thread between different iterations. This is forbidden e.g. by io_uring. If we want to use io_uring, we must ensure that the event loop remains on the same platform thread throughout its lifetime. That leaves us only the option to run the event loop outside the FJP, which means we have to live with the cost of context switching between the FJP and the event loop for every request and response.
 - Another problem with FJP is that while it tries to keep virtual threads local, framework-level knowledge is missing. We've seen benchmarks where several HTTP/2 requests that come in on one connection would end up being distributed all over the FJP, leading to large synchronization overhead when the responses have to be merged back into a single TCP connection. In the other direction, when using a DB connection pool, we can gain some performance by picking DB connections that run on the same event loop as the server connection. A shoutout to Vert.x in particular for making this easy–and benefiting from it in benchmarks.
 
@@ -46,7 +46,7 @@ When a request comes in, a virtual thread is created on the same carrier thread,
 
 ![image](https://github.com/user-attachments/assets/3dd41c86-0003-484a-b9fd-29e501ba89f4)
 
-Figure 1: Simple 'Hello World' style benchmark latency histogram. At low request rates, latency and CPU usage of the loom carrier (pink) is between that of async (orange) and loom FJP (blue). Maximum request rate (not shown) also lies between async (best) and FJP.
+Figure 1: Simple 'Hello World' style benchmark latency histogram. At low request rates, latency and CPU usage of the custom loom scheduler (pink) is between that of async (orange) and loom with FJP (blue). Maximum request rate (not shown) also lies between async (best) and FJP.
 
 This is a great start! Now let's look beyond the "immediate response" use case.
 
@@ -60,16 +60,16 @@ The Micronaut HTTP client has had this feature since 4.8, and further improved i
 
 ![image](https://github.com/user-attachments/assets/0cfdf4e1-0821-4eb8-98f6-30a267e84f5c)
 
-Figure 2: HTTP client call inside a controller, latency histogram. Latency and CPU usage of the loom carrier (pink) is close to async (orange) and far better than loom FJP (blue). Maximum request rate (not shown) is similar to that of async and better than FJP, though CPU usage exceeds async at high request rates.
+Figure 2: HTTP client call inside a controller, latency histogram. Latency and CPU usage of the custom loom scheduler (pink) is close to async (orange) and far better than loom with FJP (blue). Maximum request rate (not shown) is similar to that of async and better than FJP, though CPU usage exceeds async at high request rates.
 
 From the results, we can see that the optimization works and latency ends up very close to the async implementation (which also uses client affinity). This approach is transparent to the user.
 
 ## Non-Netty IO
 
-While Netty-based IO works great, most external code uses normal JDK IO operations. With virtual threads, blocking IO is implemented using two levels of pollers. 
+While Netty-based IO works great, most external code uses normal JDK IO operations. With virtual threads, blocking IO is implemented using two levels of pollers.
 
-1. When `InputStream.read()` is called, first a non-blocking read is attempted. 
-2. If data isn't available immediately, the file descriptor is registered with a *sub poller* (chosen by the numeric FD value). The sub pollers are themselves virtual threads. When they see data become available, they wake up the virtual thread that's waiting for it. Due to how virtual threads and the FJP work, this wakeup will usually need no context switch, the blocking thread will run on the same carrier thread as the sub poller that woke it up. 
+1. When `InputStream.read()` is called, first a non-blocking read is attempted.
+2. If data isn't available immediately, the file descriptor is registered with a *sub poller* (chosen by the numeric FD value). The sub pollers are themselves virtual threads. When they see data become available, they wake up the virtual thread that's waiting for it. Due to how virtual threads and the FJP work, this wakeup will usually need no context switch, the blocking thread will run on the same carrier thread as the sub poller that woke it up.
 3. If the sub poller also needs to wait because none of the files registered to it have data available, it registers with the *master poller* and goes to sleep itself. The master poller is a proper platform thread, not a virtual thread, so waking up the sub poller at that point does lead to a context switch.
 
 This setup is fairly rigid at the moment. There is no way for us to create our own sub pollers for a particular event loop, and even if we could, there would be no way to assign particular file descriptors to the "right" sub poller. In fact, the event loop carrier prototype has to take extra care to make sure that the poller virtual threads stay on the FJP and don't all start on the event loop by accident.
@@ -80,7 +80,7 @@ Measuring this with a realistic example is surprisingly difficult. The Micronaut
 
 ![image](https://github.com/user-attachments/assets/fe2d99a0-302b-4964-b67e-04d478c1c646)
 
-Figure 3: PostgreSQL/HikariCP database operation. Latency and CPU usage is almost identical between the loom carrier (orange) and FJP (pink). However, the loom carrier reaches a lower maximum request rate (not shown). No async benchmark here, since JDBC is a synchronous API.
+Figure 3: PostgreSQL/HikariCP database operation. Latency and CPU usage is almost identical between the custom loom scheduler (orange) and FJP (pink). However, the custom scheduler reaches a lower maximum request rate (not shown). No async benchmark here, since JDBC is a synchronous API.
 
 In the benchmark, the latency and CPU usage are on par with FJP, which is what we want. However, the loom carrier approach cannot handle a request rate as high as the pure FJP approach. This needs further work, but one possible explanation is related to HikariCP: In the loom carrier mode, connection acquisition happens on the event loop carrier thread, while release happens on the FJP. This could lead to more synchronization overhead and context switching when compared against the test where acquisition also happens on the FJP.
 
